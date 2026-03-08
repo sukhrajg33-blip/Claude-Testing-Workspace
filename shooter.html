@@ -1,0 +1,557 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <title>RETRO SHOOTER</title>
+  <style>
+    * { margin: 0; padding: 0; box-sizing: border-box; }
+    body {
+      background: #000;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      height: 100vh;
+      overflow: hidden;
+      font-family: monospace;
+    }
+    canvas { display: block; cursor: crosshair; }
+  </style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<script>
+// ─── CANVAS ───────────────────────────────────────────────────────────────────
+const W = 800, H = 600;
+const canvas = document.getElementById('c');
+const ctx = canvas.getContext('2d');
+canvas.width = W;
+canvas.height = H;
+
+// ─── WEAPONS ──────────────────────────────────────────────────────────────────
+const WEAPONS = [
+  { name:'PISTOL',  fireRate:380,  magSize:12, reloadTime:1200, bulletSpd:9,   spread:0.03, pellets:1, auto:false, color:'#ffe44e' },
+  { name:'SHOTGUN', fireRate:850,  magSize:6,  reloadTime:2000, bulletSpd:7,   spread:0.28, pellets:5, auto:false, color:'#ff7733' },
+  { name:'SMG',     fireRate:110,  magSize:30, reloadTime:1800, bulletSpd:9.5, spread:0.09, pellets:1, auto:true,  color:'#44eeff' },
+];
+
+// ─── GAME STATE ───────────────────────────────────────────────────────────────
+let state; // 'start' | 'playing' | 'paused' | 'wavebreak' | 'gameover'
+let player, bullets, enemies, particles;
+let score, highScore = 0;
+let wave, spawnQueue, nextSpawn, waveBreakAt;
+let wepIdx, ammo, reloading, reloadStart, lastShot;
+
+// ─── INPUT ────────────────────────────────────────────────────────────────────
+const keys = {};
+const mouse = { x: W / 2, y: H / 2 };
+let mouseDown = false;
+let mouseJustPressed = false; // tracks fresh click for semi-auto
+
+document.addEventListener('keydown', e => {
+  if (keys[e.key]) return; // ignore held repeats for keydown
+  keys[e.key] = true;
+  const k = e.key.toLowerCase();
+
+  if (k === 'p' && (state === 'playing' || state === 'paused'))
+    state = state === 'playing' ? 'paused' : 'playing';
+
+  if (k === 'r') startReload();
+  if (e.key === '1') switchWeapon(0);
+  if (e.key === '2') switchWeapon(1);
+  if (e.key === '3') switchWeapon(2);
+
+  if ((k === ' ' || e.key === 'Enter') && (state === 'start' || state === 'gameover'))
+    initGame();
+
+  if (['ArrowUp','ArrowDown','ArrowLeft','ArrowRight',' '].includes(e.key))
+    e.preventDefault();
+});
+document.addEventListener('keyup', e => { keys[e.key] = false; });
+
+canvas.addEventListener('mousemove', e => {
+  const r = canvas.getBoundingClientRect();
+  mouse.x = e.clientX - r.left;
+  mouse.y = e.clientY - r.top;
+});
+canvas.addEventListener('mousedown', e => {
+  if (e.button !== 0) return;
+  mouseDown = true;
+  mouseJustPressed = true;
+  if (state === 'start' || state === 'gameover') initGame();
+});
+canvas.addEventListener('mouseup', e => { if (e.button === 0) mouseDown = false; });
+canvas.addEventListener('wheel', e => {
+  if (state !== 'playing') return;
+  switchWeapon((wepIdx + (e.deltaY > 0 ? 1 : -1) + 3) % 3);
+}, { passive: true });
+
+// ─── INIT ─────────────────────────────────────────────────────────────────────
+function initGame() {
+  player = { x: W / 2, y: H / 2, size: 18, spd: 3.2, angle: 0, hp: 3, maxHp: 3, iframes: 0 };
+  bullets = []; enemies = []; particles = [];
+  score = 0; wave = 0;
+  wepIdx = 0;
+  ammo = WEAPONS.map(w => w.magSize);
+  reloading = false; reloadStart = 0; lastShot = 0;
+  state = 'playing';
+  beginWave();
+}
+
+function beginWave() {
+  wave++;
+  spawnQueue = 4 + wave * 3;
+  nextSpawn = performance.now() + 600;
+}
+
+// ─── WEAPON HELPERS ───────────────────────────────────────────────────────────
+function switchWeapon(i) {
+  if (i === wepIdx) return;
+  wepIdx = i;
+  reloading = false;
+}
+
+function startReload() {
+  if (state !== 'playing') return;
+  const w = WEAPONS[wepIdx];
+  if (reloading || ammo[wepIdx] === w.magSize) return;
+  reloading = true;
+  reloadStart = performance.now();
+}
+
+function tryShoot(now) {
+  if (state !== 'playing' || reloading) return;
+  const w = WEAPONS[wepIdx];
+  if (!w.auto && !mouseJustPressed) return;
+  if (now - lastShot < w.fireRate) return;
+  if (ammo[wepIdx] <= 0) { startReload(); return; }
+
+  lastShot = now;
+  ammo[wepIdx]--;
+
+  const base = Math.atan2(mouse.y - player.y, mouse.x - player.x);
+  for (let i = 0; i < w.pellets; i++) {
+    const ang = base + (Math.random() - 0.5) * w.spread * 2;
+    bullets.push({ x: player.x, y: player.y,
+      vx: Math.cos(ang) * w.bulletSpd, vy: Math.sin(ang) * w.bulletSpd,
+      color: w.color });
+  }
+  // muzzle flash
+  for (let i = 0; i < 6; i++) {
+    const a = base + (Math.random() - 0.5) * 0.9;
+    const spd = 2 + Math.random() * 3;
+    spawnParticle(player.x, player.y, Math.cos(a)*spd, Math.sin(a)*spd, w.color, 3, 8);
+  }
+  if (ammo[wepIdx] === 0) startReload();
+}
+
+// ─── SPAWNING ─────────────────────────────────────────────────────────────────
+function spawnEnemy(now) {
+  if (spawnQueue <= 0 || now < nextSpawn) return;
+  spawnQueue--;
+  nextSpawn = now + Math.max(280, 900 - wave * 45);
+
+  let x, y;
+  const side = Math.floor(Math.random() * 4);
+  if (side === 0)      { x = Math.random() * W; y = -22; }
+  else if (side === 1) { x = W + 22; y = Math.random() * H; }
+  else if (side === 2) { x = Math.random() * W; y = H + 22; }
+  else                 { x = -22; y = Math.random() * H; }
+
+  const runner = wave >= 3 && Math.random() < 0.33;
+  const tank   = wave >= 6 && Math.random() < 0.15;
+  enemies.push({
+    x, y,
+    size:  tank ? 22 : runner ? 11 : 17,
+    spd:   tank ? 0.8 + wave*0.05 : runner ? 2.3 + wave*0.12 : 1.1 + wave*0.09,
+    hp:    tank ? 4 : wave >= 5 && !runner ? 2 : 1,
+    maxHp: tank ? 4 : wave >= 5 && !runner ? 2 : 1,
+    color: tank ? '#cc44ff' : runner ? '#ff9922' : '#ff3344',
+    glow:  tank ? '#aa00ff' : runner ? '#ff6600' : '#ff0022',
+    runner, tank,
+  });
+}
+
+// ─── PARTICLES ────────────────────────────────────────────────────────────────
+function spawnParticle(x, y, vx, vy, color, size, life) {
+  particles.push({ x, y, vx, vy, color, size, life, maxLife: life });
+}
+
+// ─── UPDATE ───────────────────────────────────────────────────────────────────
+function update(now) {
+  if (state !== 'playing') return;
+
+  // Reload tick
+  if (reloading && now - reloadStart >= WEAPONS[wepIdx].reloadTime) {
+    ammo[wepIdx] = WEAPONS[wepIdx].magSize;
+    reloading = false;
+  }
+
+  // Shoot
+  if (mouseDown) tryShoot(now);
+
+  // Player movement
+  const mv = { x: 0, y: 0 };
+  if (keys['ArrowUp']    || keys['w'] || keys['W']) mv.y -= 1;
+  if (keys['ArrowDown']  || keys['s'] || keys['S']) mv.y += 1;
+  if (keys['ArrowLeft']  || keys['a'] || keys['A']) mv.x -= 1;
+  if (keys['ArrowRight'] || keys['d'] || keys['D']) mv.x += 1;
+  const len = Math.sqrt(mv.x*mv.x + mv.y*mv.y) || 1;
+  const spd = player.spd / (len > 1 ? len : 1);
+  player.x = Math.max(player.size, Math.min(W - player.size, player.x + mv.x * spd));
+  player.y = Math.max(player.size, Math.min(H - player.size, player.y + mv.y * spd));
+  player.angle = Math.atan2(mouse.y - player.y, mouse.x - player.x);
+
+  if (player.iframes > 0) player.iframes--;
+
+  // Spawn
+  spawnEnemy(now);
+
+  // Bullets move & cull
+  bullets = bullets.filter(b => {
+    b.x += b.vx; b.y += b.vy;
+    return b.x > -15 && b.x < W + 15 && b.y > -15 && b.y < H + 15;
+  });
+
+  // Enemies move
+  enemies.forEach(en => {
+    const dx = player.x - en.x, dy = player.y - en.y;
+    const d = Math.sqrt(dx*dx + dy*dy) || 1;
+    en.x += (dx/d) * en.spd;
+    en.y += (dy/d) * en.spd;
+  });
+
+  // Bullet ↔ enemy
+  const hitBullets = new Set();
+  bullets.forEach((b, bi) => {
+    enemies.forEach((en, ei) => {
+      if (hitBullets.has(bi)) return;
+      if (Math.abs(b.x - en.x) < en.size && Math.abs(b.y - en.y) < en.size) {
+        hitBullets.add(bi);
+        en.hp--;
+        for (let i = 0; i < 5; i++) {
+          const a = Math.random() * Math.PI * 2;
+          spawnParticle(en.x, en.y, Math.cos(a)*(1.5+Math.random()*2), Math.sin(a)*(1.5+Math.random()*2), en.color, 3, 10);
+        }
+        if (en.hp <= 0) {
+          score += en.tank ? 30 : en.runner ? 20 : 10;
+          for (let i = 0; i < 14; i++) {
+            const a = Math.random() * Math.PI * 2;
+            spawnParticle(en.x, en.y, Math.cos(a)*(1+Math.random()*4), Math.sin(a)*(1+Math.random()*4), en.glow, 4, 18);
+          }
+          enemies.splice(enemies.indexOf(en), 1);
+        }
+      }
+    });
+  });
+  bullets = bullets.filter((_, i) => !hitBullets.has(i));
+
+  // Enemy ↔ player
+  if (player.iframes === 0) {
+    for (const en of enemies) {
+      const dx = player.x - en.x, dy = player.y - en.y;
+      if (Math.sqrt(dx*dx + dy*dy) < player.size + en.size - 4) {
+        player.hp--;
+        player.iframes = 90;
+        const d = Math.sqrt(dx*dx + dy*dy) || 1;
+        en.x -= (dx/d) * 28;
+        en.y -= (dy/d) * 28;
+        if (player.hp <= 0) {
+          if (score > highScore) highScore = score;
+          state = 'gameover';
+          return;
+        }
+        break;
+      }
+    }
+  }
+
+  // Particles
+  particles = particles.filter(p => {
+    p.x += p.vx; p.y += p.vy;
+    p.vx *= 0.91; p.vy *= 0.91;
+    return --p.life > 0;
+  });
+
+  // Wave clear check
+  if (spawnQueue === 0 && enemies.length === 0) {
+    state = 'wavebreak';
+    waveBreakAt = now;
+  }
+}
+
+// ─── DRAW HELPERS ─────────────────────────────────────────────────────────────
+function rrect(x, y, w, h, r) {
+  ctx.beginPath();
+  ctx.moveTo(x+r, y);
+  ctx.lineTo(x+w-r, y); ctx.quadraticCurveTo(x+w, y, x+w, y+r);
+  ctx.lineTo(x+w, y+h-r); ctx.quadraticCurveTo(x+w, y+h, x+w-r, y+h);
+  ctx.lineTo(x+r, y+h); ctx.quadraticCurveTo(x, y+h, x, y+h-r);
+  ctx.lineTo(x, y+r); ctx.quadraticCurveTo(x, y, x+r, y);
+  ctx.closePath();
+}
+
+function glow(color, blur) { ctx.shadowColor = color; ctx.shadowBlur = blur; }
+function noGlow() { ctx.shadowBlur = 0; }
+
+// ─── DRAW ─────────────────────────────────────────────────────────────────────
+function drawBg() {
+  ctx.fillStyle = '#0a0a1a';
+  ctx.fillRect(0, 0, W, H);
+  ctx.fillStyle = '#12122a';
+  const gs = 40;
+  for (let x = 0; x < W; x += gs)
+    for (let y = 0; y < H; y += gs)
+      ctx.fillRect(x + gs/2 - 1, y + gs/2 - 1, 2, 2);
+}
+
+function drawPlayer() {
+  if (player.iframes > 0 && Math.floor(player.iframes / 6) % 2 === 1) return;
+  ctx.save();
+  ctx.translate(player.x, player.y);
+  ctx.rotate(player.angle);
+  const s = player.size;
+  glow('#4ecca3', 14);
+  ctx.fillStyle = '#4ecca3';
+  rrect(-s, -s, s*2, s*2, 3); ctx.fill();
+  ctx.fillStyle = '#fff';
+  ctx.fillRect(s - 5, -4, 9, 8);
+  noGlow();
+  ctx.restore();
+}
+
+function drawEnemies() {
+  enemies.forEach(en => {
+    ctx.save();
+    ctx.translate(en.x, en.y);
+    glow(en.glow, 14);
+    ctx.fillStyle = en.color;
+    if (en.runner) {
+      ctx.beginPath();
+      ctx.moveTo(0, -en.size);
+      ctx.lineTo(en.size * 0.87, en.size * 0.5);
+      ctx.lineTo(-en.size * 0.87, en.size * 0.5);
+      ctx.closePath();
+      ctx.fill();
+    } else {
+      rrect(-en.size, -en.size, en.size*2, en.size*2, 3);
+      ctx.fill();
+    }
+    noGlow();
+    if (en.maxHp > 1) {
+      const bw = en.size * 2;
+      ctx.fillStyle = '#222';
+      ctx.fillRect(-en.size, en.size + 3, bw, 4);
+      ctx.fillStyle = en.color;
+      ctx.fillRect(-en.size, en.size + 3, bw * (en.hp / en.maxHp), 4);
+    }
+    ctx.restore();
+  });
+}
+
+function drawBullets() {
+  bullets.forEach(b => {
+    ctx.beginPath();
+    ctx.arc(b.x, b.y, 3.5, 0, Math.PI * 2);
+    ctx.fillStyle = b.color;
+    glow(b.color, 10);
+    ctx.fill();
+    noGlow();
+  });
+}
+
+function drawParticles() {
+  particles.forEach(p => {
+    ctx.globalAlpha = p.life / p.maxLife;
+    ctx.beginPath();
+    ctx.arc(p.x, p.y, p.size * (p.life / p.maxLife), 0, Math.PI * 2);
+    ctx.fillStyle = p.color;
+    glow(p.color, 6);
+    ctx.fill();
+    noGlow();
+  });
+  ctx.globalAlpha = 1;
+}
+
+function drawHUD() {
+  // ── Score
+  ctx.textAlign = 'left';
+  ctx.fillStyle = '#555'; ctx.font = 'bold 13px monospace';
+  ctx.fillText('SCORE', 16, 26);
+  ctx.fillStyle = '#fff'; ctx.font = 'bold 22px monospace';
+  ctx.fillText(score, 16, 52);
+
+  // ── Wave
+  ctx.textAlign = 'center';
+  ctx.fillStyle = '#555'; ctx.font = 'bold 13px monospace';
+  ctx.fillText('WAVE', W/2, 26);
+  ctx.fillStyle = '#fff'; ctx.font = 'bold 22px monospace';
+  ctx.fillText(wave, W/2, 52);
+
+  // ── Health
+  ctx.textAlign = 'right';
+  ctx.fillStyle = '#555'; ctx.font = 'bold 13px monospace';
+  ctx.fillText('HEALTH', W - 16, 26);
+  for (let i = 0; i < player.maxHp; i++) {
+    ctx.fillStyle = i < player.hp ? '#ff3355' : '#2a2a2a';
+    glow(i < player.hp ? '#ff1133' : 'transparent', i < player.hp ? 8 : 0);
+    ctx.font = '24px monospace';
+    ctx.fillText('♥', W - 16 - i * 28, 52);
+    noGlow();
+  }
+
+  // ── Weapon bar
+  const bw = 312, bh = 56;
+  const bx = W/2 - bw/2, by = H - bh - 16;
+
+  ctx.fillStyle = 'rgba(0,0,0,0.65)';
+  rrect(bx - 10, by - 10, bw + 20, bh + 20, 8); ctx.fill();
+
+  WEAPONS.forEach((w, i) => {
+    const sw = bw / 3;
+    const sx = bx + i * sw;
+    const active = i === wepIdx;
+
+    ctx.fillStyle = active ? 'rgba(78,204,163,0.15)' : 'rgba(255,255,255,0.03)';
+    rrect(sx, by, sw - 4, bh, 5); ctx.fill();
+
+    if (active) {
+      ctx.strokeStyle = '#4ecca3'; ctx.lineWidth = 1.5;
+      rrect(sx, by, sw - 4, bh, 5); ctx.stroke();
+    }
+
+    ctx.textAlign = 'center';
+    ctx.font = `bold ${active ? 13 : 11}px monospace`;
+    ctx.fillStyle = active ? '#fff' : '#555';
+    ctx.fillText(`${i+1}. ${w.name}`, sx + (sw-4)/2, by + 20);
+
+    const isEmpty = ammo[i] === 0;
+    ctx.font = `${active ? 12 : 10}px monospace`;
+    ctx.fillStyle = active ? (isEmpty ? '#ff5555' : w.color) : '#3a3a3a';
+    ctx.fillText(`${ammo[i]} / ${w.magSize}`, sx + (sw-4)/2, by + 38);
+  });
+
+  // ── Reload bar
+  if (reloading) {
+    const prog = Math.min(1, (performance.now() - reloadStart) / WEAPONS[wepIdx].reloadTime);
+    const ry = by - 20;
+    ctx.fillStyle = '#1a1a1a';
+    ctx.fillRect(bx, ry, bw - 4, 7);
+    glow('#ffe44e', 8);
+    ctx.fillStyle = '#ffe44e';
+    ctx.fillRect(bx, ry, (bw - 4) * prog, 7);
+    noGlow();
+    ctx.textAlign = 'center';
+    ctx.font = '10px monospace';
+    ctx.fillStyle = '#ffe44e';
+    ctx.fillText('RELOADING', W/2, ry - 4);
+  }
+
+  ctx.textAlign = 'left';
+}
+
+function drawCenteredText(title, titleColor, sub, hint) {
+  ctx.fillStyle = 'rgba(0,0,0,0.75)';
+  ctx.fillRect(0, 0, W, H);
+
+  ctx.textAlign = 'center';
+  ctx.font = 'bold 54px monospace';
+  glow(titleColor, 22);
+  ctx.fillStyle = titleColor;
+  ctx.fillText(title, W/2, H/2 - 30);
+  noGlow();
+
+  if (sub) {
+    ctx.font = '20px monospace';
+    ctx.fillStyle = '#ccc';
+    ctx.fillText(sub, W/2, H/2 + 14);
+  }
+  if (hint) {
+    ctx.font = '13px monospace';
+    ctx.fillStyle = '#444';
+    ctx.fillText(hint, W/2, H/2 + 46);
+  }
+  ctx.textAlign = 'left';
+}
+
+// ─── MAIN LOOP ────────────────────────────────────────────────────────────────
+function loop(now) {
+  requestAnimationFrame(loop);
+  update(now);
+
+  drawBg();
+
+  if (state !== 'start') {
+    drawParticles();
+    drawBullets();
+    drawEnemies();
+    drawPlayer();
+    drawHUD();
+  }
+
+  if (state === 'start') {
+    drawCenteredText('RETRO SHOOTER', '#4ecca3',
+      'Survive endless waves of enemies',
+      'SPACE · CLICK · ENTER to start');
+
+    ctx.textAlign = 'center';
+    ctx.font = '12px monospace';
+    ctx.fillStyle = '#333';
+    const lines = [
+      'ARROW KEYS / WASD — move',
+      'MOUSE — aim   CLICK — shoot   R — reload',
+      '1 / 2 / 3 or SCROLL — switch weapon   P — pause',
+    ];
+    lines.forEach((l, i) => ctx.fillText(l, W/2, H/2 + 90 + i * 18));
+    ctx.textAlign = 'left';
+
+  } else if (state === 'paused') {
+    drawCenteredText('PAUSED', '#ffe44e', '', 'P to resume');
+
+  } else if (state === 'gameover') {
+    drawCenteredText('GAME OVER', '#ff3355',
+      `SCORE: ${score}   BEST: ${highScore}`,
+      'SPACE · CLICK · ENTER to restart');
+
+  } else if (state === 'wavebreak') {
+    const elapsed = now - waveBreakAt;
+    const delay = 2400;
+
+    ctx.fillStyle = 'rgba(0,0,0,0.55)';
+    ctx.fillRect(0, 0, W, H);
+    ctx.textAlign = 'center';
+
+    glow('#ffe44e', 20);
+    ctx.fillStyle = '#ffe44e';
+    ctx.font = 'bold 46px monospace';
+    ctx.fillText(`WAVE ${wave} CLEAR`, W/2, H/2);
+    noGlow();
+
+    ctx.fillStyle = '#888';
+    ctx.font = '18px monospace';
+    ctx.fillText(`GET READY — WAVE ${wave + 1} INCOMING`, W/2, H/2 + 40);
+
+    // countdown bar
+    const prog = elapsed / delay;
+    ctx.fillStyle = '#1a1a1a';
+    ctx.fillRect(W/2 - 100, H/2 + 60, 200, 6);
+    glow('#4ecca3', 6);
+    ctx.fillStyle = '#4ecca3';
+    ctx.fillRect(W/2 - 100, H/2 + 60, 200 * prog, 6);
+    noGlow();
+
+    ctx.textAlign = 'left';
+
+    if (elapsed >= delay) {
+      state = 'playing';
+      beginWave();
+    }
+  }
+
+  mouseJustPressed = false; // consume after each frame
+}
+
+state = 'start';
+requestAnimationFrame(loop);
+</script>
+</body>
+</html>
